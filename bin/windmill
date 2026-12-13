@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""Windmill Protocol CLI.
+
+Usage:
+    windmill demo [--scenario X] [--policy Y]
+    windmill sim  [--scenario X] [--policy Y]
+    windmill bench [--output PATH]
+
+Exit codes: 0 ok, 2 usage error or refusal (core absent), 1 other error.
+Simulation only; see SPEC.md. If windmill.core is absent, demo/sim/bench
+refuse with exit 2 rather than printing fabricated numbers.
+"""
+
+import importlib.util
+import json
+import os
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+SCENARIOS = ("steady_wind", "variable", "calm_spells", "stormy", "seasonal")
+# Mirror of the contract's POLICIES, used to validate arguments even when
+# the core is absent. When the core is present its own POLICIES wins.
+KNOWN_POLICIES = ("windmill", "windmill_no_reef", "hybrid", "grid")
+
+USAGE = """usage: windmill <demo|bench|sim> [--scenario X] [--policy Y]
+
+  demo   print a small real simulation summary
+  sim    print metrics JSON for one scenario/policy
+  bench  run all scenarios x policies x seeds 42..46, write bench/results.json
+
+options:
+  --scenario X   one of: %s (default: variable)
+  --policy Y     one of: %s (default: windmill)
+  --output PATH  bench only: results path (default: bench/results.json)
+  -h, --help     show this help
+
+exit codes: 0 ok, 2 usage/refusal, 1 error""" % (
+    ", ".join(SCENARIOS),
+    ", ".join(KNOWN_POLICIES),
+)
+
+
+def load_core():
+    """Return (generate_scenario, simulate, POLICIES) or None if absent."""
+    try:
+        from windmill.core import POLICIES, generate_scenario, simulate
+    except ImportError:
+        return None
+    return generate_scenario, simulate, POLICIES
+
+
+def load_bench_module():
+    path = os.path.join(ROOT, "bench", "bench.py")
+    spec = importlib.util.spec_from_file_location("windmill_bench", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def parse_args(argv):
+    """Return (command, options) or raise ValueError with a message."""
+    if not argv:
+        raise ValueError("no command given")
+    command = argv[0]
+    if command in ("-h", "--help"):
+        return "help", {}
+    if command not in ("demo", "bench", "sim"):
+        raise ValueError("unknown command: %s" % command)
+    options = {"scenario": "variable", "policy": "windmill", "output": None}
+    rest = argv[1:]
+    index = 0
+    while index < len(rest):
+        flag = rest[index]
+        if flag in ("-h", "--help"):
+            return "help", {}
+        if flag not in ("--scenario", "--policy", "--output"):
+            raise ValueError("unknown option: %s" % flag)
+        if index + 1 >= len(rest):
+            raise ValueError("option %s needs a value" % flag)
+        options[flag[2:]] = rest[index + 1]
+        index += 2
+    if options["scenario"] not in SCENARIOS:
+        raise ValueError(
+            "unknown scenario: %s (choose from %s)"
+            % (options["scenario"], ", ".join(SCENARIOS))
+        )
+    if options["policy"] not in KNOWN_POLICIES:
+        raise ValueError(
+            "unknown policy: %s (choose from %s)"
+            % (options["policy"], ", ".join(KNOWN_POLICIES))
+        )
+    if options["output"] is not None and command != "bench":
+        raise ValueError("--output is only valid with bench")
+    return command, options
+
+
+def refuse():
+    print(
+        "error: windmill.core is not available; refusing to fabricate results",
+        file=sys.stderr,
+    )
+    return 2
+
+
+def run_one(core, scenario, policy):
+    generate_scenario, simulate, policies = core
+    if policy not in policies:
+        raise ValueError("policy %s not provided by core" % policy)
+    data = generate_scenario(scenario, seed=42)
+    return simulate(policy, data["jobs"], data["wind"])
+
+
+def print_demo(scenario, policy, metrics):
+    print("Windmill Protocol demo (simulation only)")
+    print("scenario: %s   policy: %s   seed: 42" % (scenario, policy))
+    print(
+        "completed: %s/%s sacks   deadline misses: %s"
+        % (metrics["completed"], metrics["total"], metrics["deadline_misses"])
+    )
+    print(
+        "mean latency: %.1f ticks   p95: %.1f   max: %.1f"
+        % (metrics["mean_latency"], metrics["p95_latency"], metrics["max_latency"])
+    )
+    print(
+        "flour delivered: %.1f   stockout ticks: %s   final store: %.1f"
+        % (metrics["flour_delivered"], metrics["stockout_ticks"],
+           metrics["final_store"])
+    )
+    print(
+        "energy harvested: %.1f   wasted: %.1f   grid: %.1f"
+        % (metrics["energy_harvested"], metrics["energy_wasted"],
+           metrics["grid_energy"])
+    )
+    print(
+        "idle ticks: %s   reefed ticks: %s   damage events: %s   downtime: %s"
+        % (metrics["idle_ticks"], metrics["reefed_ticks"],
+           metrics["damage_events"], metrics["downtime_ticks"])
+    )
+    print(
+        "total cost: %.2f   cost per completed: %.2f"
+        % (metrics["total_cost"], metrics["cost_per_completed"])
+    )
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    try:
+        command, options = parse_args(argv)
+    except ValueError as exc:
+        print("error: %s" % exc, file=sys.stderr)
+        print(USAGE, file=sys.stderr)
+        return 2
+    if command == "help":
+        print(USAGE)
+        return 0
+
+    try:
+        if command == "bench":
+            bench = load_bench_module()
+            bench_argv = []
+            if options["output"] is not None:
+                bench_argv = ["--output", options["output"]]
+            return bench.main(bench_argv)
+
+        core = load_core()
+        if core is None:
+            return refuse()
+        metrics = run_one(core, options["scenario"], options["policy"])
+        if command == "sim":
+            print(json.dumps(metrics, indent=2, sort_keys=True))
+        else:
+            print_demo(options["scenario"], options["policy"], metrics)
+        return 0
+    except ValueError as exc:
+        print("error: %s" % exc, file=sys.stderr)
+        return 2
+    except Exception as exc:
+        print("error: %s" % exc, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
